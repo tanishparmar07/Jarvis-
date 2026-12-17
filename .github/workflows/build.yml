@@ -1,0 +1,227 @@
+name: Build Jarvis
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/com/jarvis/test app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'Jarvis'
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.jarvis.test'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.jarvis.test'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.1'
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+          }
+          dependencies { implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.19.2' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+            <application android:label="Jarvis" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".ListenService" android:exported="false" android:foregroundServiceType="microphone"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/jarvis/test/MainActivity.java <<'EOF'
+          package com.jarvis.test;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(60, 200, 60, 60);
+                  TextView info = new TextView(this);
+                  info.setTextSize(18);
+                  info.setText("Tap Start, lock the phone, then say: Hey Jarvis");
+                  box.addView(info);
+                  add(box, "Start listening", () -> {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"}, 1);
+                          Toast.makeText(this, "Allow the mic, then tap Start again", Toast.LENGTH_LONG).show();
+                      } else {
+                          startForegroundService(new Intent(this, ListenService.class));
+                      }
+                  });
+                  add(box, "Stop", () -> stopService(new Intent(this, ListenService.class)));
+                  add(box, "Battery settings", () -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                          android.net.Uri.parse("package:" + getPackageName()))));
+                  setContentView(box);
+              }
+              private void add(LinearLayout box, String text, Runnable r) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(v -> r.run());
+                  box.addView(b);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/test/ListenService.java <<'EOF'
+          package com.jarvis.test;
+
+          import ai.onnxruntime.*;
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.media.*;
+          import android.os.*;
+          import android.speech.tts.TextToSpeech;
+          import java.io.InputStream;
+          import java.nio.FloatBuffer;
+          import java.util.Collections;
+
+          public class ListenService extends Service {
+              private volatile boolean running;
+              private Thread worker;
+              private TextToSpeech tts;
+              private PowerManager.WakeLock lock;
+              private int heard = 0;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              private Notification note(String text) {
+                  return new Notification.Builder(this, "jarvis")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentTitle("Jarvis").setContentText(text)
+                          .setOnlyAlertOnce(true).build();
+              }
+
+              @Override public int onStartCommand(Intent i, int flags, int id) {
+                  if (running) return START_NOT_STICKY;
+                  getSystemService(NotificationManager.class).createNotificationChannel(
+                          new NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, note("Listening for Hey Jarvis"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:listen");
+                  lock.acquire();
+                  tts = new TextToSpeech(this, s -> {});
+                  running = true;
+                  worker = new Thread(this::listen);
+                  worker.start();
+                  return START_NOT_STICKY;
+              }
+
+              private OrtSession load(OrtEnvironment env, String name) throws Exception {
+                  try (InputStream in = getAssets().open(name)) {
+                      return env.createSession(in.readAllBytes(), new OrtSession.SessionOptions());
+                  }
+              }
+
+              private float[] run(OrtEnvironment env, OrtSession s, float[] data, long[] shape) throws Exception {
+                  try (OnnxTensor t = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape);
+                       OrtSession.Result r = s.run(Collections.singletonMap(s.getInputNames().iterator().next(), t))) {
+                      FloatBuffer f = ((OnnxTensor) r.get(0)).getFloatBuffer();
+                      float[] out = new float[f.remaining()];
+                      f.get(out);
+                      return out;
+                  }
+              }
+
+              private void listen() {
+                  AudioRecord rec = null;
+                  try {
+                      OrtEnvironment env = OrtEnvironment.getEnvironment();
+                      OrtSession mel = load(env, "melspectrogram.onnx");
+                      OrtSession embed = load(env, "embedding_model.onnx");
+                      OrtSession word = load(env, "hey_jarvis_v0.1.onnx");
+                      int min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                      rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 12800));
+                      rec.startRecording();
+                      short[] chunk = new short[1280];
+                      float[] audio = new float[1760];
+                      float[] mels = new float[76 * 32];
+                      java.util.Arrays.fill(mels, 1f);
+                      float[] feats = new float[16 * 96];
+                      int seen = 0;
+                      while (running) {
+                          int got = 0;
+                          while (got < 1280 && running) {
+                              int n = rec.read(chunk, got, 1280 - got);
+                              if (n < 0) throw new Exception("Mic error " + n);
+                              got += n;
+                          }
+                          System.arraycopy(audio, 1280, audio, 0, 480);
+                          for (int k = 0; k < 1280; k++) audio[480 + k] = chunk[k];
+                          float[] m = run(env, mel, audio, new long[]{1, 1760});
+                          System.arraycopy(mels, m.length, mels, 0, mels.length - m.length);
+                          for (int k = 0; k < m.length; k++) mels[mels.length - m.length + k] = m[k] / 10f + 2f;
+                          float[] e = run(env, embed, mels, new long[]{1, 76, 32, 1});
+                          System.arraycopy(feats, 96, feats, 0, feats.length - 96);
+                          System.arraycopy(e, 0, feats, feats.length - 96, 96);
+                          if (++seen < 20) continue;
+                          float score = run(env, word, feats, new long[]{1, 16, 96})[0];
+                          if (score > 0.5f) {
+                              heard++;
+                              getSystemService(NotificationManager.class).notify(1, note("Heard you " + heard + " times"));
+                              tts.speak("Yes, I'm listening", TextToSpeech.QUEUE_FLUSH, null, "r");
+                              seen = 0;
+                              java.util.Arrays.fill(feats, 0f);
+                          }
+                      }
+                  } catch (Exception ex) {
+                      getSystemService(NotificationManager.class).notify(2, note("Error: " + ex.getMessage()));
+                  } finally {
+                      if (rec != null) rec.release();
+                  }
+              }
+
+              @Override public void onDestroy() {
+                  running = false;
+                  try { if (worker != null) worker.join(1000); } catch (InterruptedException ignored) {}
+                  if (tts != null) tts.shutdown();
+                  if (lock != null && lock.isHeld()) lock.release();
+                  super.onDestroy();
+              }
+          }
+          EOF
+          for f in melspectrogram.onnx embedding_model.onnx hey_jarvis_v0.1.onnx; do
+            curl -fsSL -o app/src/main/assets/$f https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$f
+          done
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish the app file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Jarvis test ${{ github.run_number }}"
