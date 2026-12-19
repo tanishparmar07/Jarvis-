@@ -1,0 +1,890 @@
+name: Build Jarvis
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write the app
+        run: |
+          mkdir -p app/src/main/java/com/jarvis/test app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'Jarvis'
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.jarvis.test'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.jarvis.test'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 3
+                  versionName '0.3'
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+          }
+          dependencies { implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.19.2' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.READ_CONTACTS"/>
+            <uses-permission android:name="android.permission.CALL_PHONE"/>
+            <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <queries>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+              </intent>
+              <package android:name="org.woheller69.ttsengine"/>
+            </queries>
+            <application android:label="Jarvis" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".ListenService" android:exported="false" android:foregroundServiceType="microphone"/>
+              <service android:name=".JarvisTile" android:exported="true" android:label="Jarvis"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/jarvis/test/MainActivity.java <<'EOF'
+          package com.jarvis.test;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              private boolean hasMic() {
+                  return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void startListening() {
+                  startForegroundService(new Intent(this, ListenService.class));
+              }
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (getIntent().getBooleanExtra("auto", false) && hasMic()) {
+                      startListening();
+                      finish();
+                      return;
+                  }
+                  ScrollView sv = new ScrollView(this);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(60, 160, 60, 60);
+                  sv.addView(box);
+                  TextView info = new TextView(this);
+                  info.setTextSize(17);
+                  info.setText("Jarvis v0.3\n\n"
+                          + "First time:\n"
+                          + "1. Tap Start listening and allow everything.\n"
+                          + "2. Tap Allow opening apps and switch it on.\n"
+                          + "3. Tap Battery settings and allow background use.\n\n"
+                          + "Then say: Hey Jarvis. Wait for the chime, then say your command.\n\n"
+                          + "Try: open YouTube, call Mom, set alarm for 6:30 am, "
+                          + "timer for 5 minutes, what time is it.\n\n"
+                          + "Listens only while charging or above 40% battery.\n");
+                  box.addView(info);
+                  add(box, "Start listening", () -> {
+                      if (hasMic()) {
+                          startListening();
+                      } else {
+                          requestPermissions(new String[]{
+                                  Manifest.permission.RECORD_AUDIO,
+                                  "android.permission.POST_NOTIFICATIONS",
+                                  Manifest.permission.READ_CONTACTS,
+                                  Manifest.permission.CALL_PHONE}, 1);
+                      }
+                  });
+                  add(box, "Stop", () -> stopService(new Intent(this, ListenService.class)));
+                  add(box, "Allow opening apps", () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:" + getPackageName()))));
+                  add(box, "Voice settings", () -> {
+                      try {
+                          startActivity(new Intent("com.android.settings.TTS_SETTINGS"));
+                      } catch (Exception e) {
+                          startActivity(new Intent(Settings.ACTION_SETTINGS));
+                      }
+                  });
+                  add(box, "Battery settings", () -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                          Uri.parse("package:" + getPackageName()))));
+                  setContentView(sv);
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+                  super.onRequestPermissionsResult(code, perms, results);
+                  if (hasMic()) startListening();
+              }
+
+              private void add(LinearLayout box, String text, Runnable r) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(v -> r.run());
+                  box.addView(b);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/test/JarvisTile.java <<'EOF'
+          package com.jarvis.test;
+
+          import android.app.PendingIntent;
+          import android.content.Intent;
+          import android.graphics.drawable.Icon;
+          import android.os.Build;
+          import android.service.quicksettings.Tile;
+          import android.service.quicksettings.TileService;
+
+          public class JarvisTile extends TileService {
+              @Override public void onStartListening() { refresh(); }
+
+              private void refresh() {
+                  Tile t = getQsTile();
+                  if (t == null) return;
+                  t.setLabel("Jarvis");
+                  t.setIcon(Icon.createWithResource("android", android.R.drawable.ic_btn_speak_now));
+                  t.setState(ListenService.ON ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+                  t.updateTile();
+              }
+
+              @Override public void onClick() {
+                  if (ListenService.ON) {
+                      stopService(new Intent(this, ListenService.class));
+                      ListenService.ON = false;
+                      refresh();
+                      return;
+                  }
+                  unlockAndRun(() -> {
+                      Intent i = new Intent(this, MainActivity.class)
+                              .putExtra("auto", true)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          startActivityAndCollapse(PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE));
+                      } else {
+                          startActivityAndCollapse(i);
+                      }
+                  });
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/test/ListenService.java <<'EOF'
+          package com.jarvis.test;
+
+          import ai.onnxruntime.OnnxTensor;
+          import ai.onnxruntime.OrtEnvironment;
+          import ai.onnxruntime.OrtSession;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.drawable.Icon;
+          import android.media.AudioDeviceInfo;
+          import android.media.AudioFormat;
+          import android.media.AudioManager;
+          import android.media.AudioRecord;
+          import android.media.MediaRecorder;
+          import android.media.ToneGenerator;
+          import android.os.BatteryManager;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.os.SystemClock;
+          import android.speech.RecognitionListener;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.nio.FloatBuffer;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.Collections;
+          import java.util.Locale;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+
+          public class ListenService extends Service {
+              static volatile boolean ON = false;
+              private static final float WAKE = 0.45f;
+              private static final int GAIN = 3;
+              private static final String PIPER_ENGINE = "org.woheller69.ttsengine";
+
+              private volatile boolean running;
+              private volatile boolean paused;
+              private volatile boolean talkRequested;
+              private volatile int heard = 0;
+              private volatile int busy = 0;
+              private volatile String status = "Starting";
+              private volatile String lastCmd = "";
+              private Thread worker;
+              private PowerManager.WakeLock lock;
+              private final Handler main = new Handler(Looper.getMainLooper());
+
+              private TextToSpeech tts;
+              private volatile boolean ttsReady;
+              private volatile CountDownLatch pending;
+              private int savedVol = -1;
+              private SpeechRecognizer sr;
+
+              private OrtEnvironment env;
+              private OrtSession mel, embed, word;
+              private final float[] audio = new float[1760];
+              private final float[] mels = new float[76 * 32];
+              private final float[] feats = new float[16 * 96];
+              private int seen = 0;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              private Notification note(String text) {
+                  int f = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+                  PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, ListenService.class).setAction("STOP"), f);
+                  PendingIntent talk = PendingIntent.getService(this, 2, new Intent(this, ListenService.class).setAction("TALK"), f);
+                  PendingIntent open = PendingIntent.getActivity(this, 3, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(this, "jarvis")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentTitle("Jarvis")
+                          .setContentText(text)
+                          .setContentIntent(open)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .setVisibility(Notification.VISIBILITY_PUBLIC)
+                          .addAction(new Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_btn_speak_now), "Talk", talk).build())
+                          .addAction(new Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Stop", stop).build())
+                          .build();
+              }
+
+              private void show() {
+                  getSystemService(NotificationManager.class).notify(1, note(status));
+              }
+
+              private String idleStatus() {
+                  return lastCmd.isEmpty() ? "Hey Jarvis is on" : "Hey Jarvis is on. Last command: " + lastCmd;
+              }
+
+              // ---------- voice (text to speech) ----------
+
+              private void initTts(boolean allowPiper) {
+                  String engine = null;
+                  if (allowPiper) {
+                      try {
+                          getPackageManager().getPackageInfo(PIPER_ENGINE, 0);
+                          engine = PIPER_ENGINE;
+                      } catch (Exception ignored) {
+                      }
+                  }
+                  final boolean custom = engine != null;
+                  tts = new TextToSpeech(this, st -> {
+                      if (st == TextToSpeech.SUCCESS) {
+                          tts.setLanguage(new Locale("en", "GB"));
+                          if (!custom) tts.setPitch(0.7f);
+                          tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                              @Override public void onStart(String id) {}
+                              @Override public void onDone(String id) { finishSpeech(); }
+                              @Override public void onError(String id) { finishSpeech(); }
+                          });
+                          ttsReady = true;
+                      } else if (custom) {
+                          tts.shutdown();
+                          initTts(false);
+                      }
+                  }, engine);
+              }
+
+              private synchronized void raiseVolume() {
+                  AudioManager am = getSystemService(AudioManager.class);
+                  for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                      int t = d.getType();
+                      if (t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || t == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                              || t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                              || t == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                          return;
+                      }
+                  }
+                  int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                  int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                  int want = (int) Math.ceil(max * 0.8);
+                  if (cur < want) {
+                      if (savedVol < 0) savedVol = cur;
+                      am.setStreamVolume(AudioManager.STREAM_MUSIC, want, 0);
+                  }
+              }
+
+              private synchronized void finishSpeech() {
+                  if (savedVol >= 0) {
+                      try {
+                          getSystemService(AudioManager.class).setStreamVolume(AudioManager.STREAM_MUSIC, savedVol, 0);
+                      } catch (Exception ignored) {
+                      }
+                      savedVol = -1;
+                  }
+                  CountDownLatch l = pending;
+                  pending = null;
+                  if (l != null) l.countDown();
+              }
+
+              private void say(String text, CountDownLatch done) {
+                  if (tts == null || !ttsReady) {
+                      if (done != null) done.countDown();
+                      return;
+                  }
+                  pending = done;
+                  raiseVolume();
+                  Bundle p = new Bundle();
+                  p.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+                  p.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+                  if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, p, "jv") != TextToSpeech.SUCCESS) finishSpeech();
+              }
+
+              private void beep() {
+                  try {
+                      final ToneGenerator g = new ToneGenerator(AudioManager.STREAM_MUSIC, 100);
+                      g.startTone(ToneGenerator.TONE_PROP_ACK, 200);
+                      main.postDelayed(g::release, 600);
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              // ---------- hearing the command (speech to text) ----------
+
+              private void destroyRecognizer() {
+                  if (sr != null) {
+                      try {
+                          sr.cancel();
+                          sr.destroy();
+                      } catch (Exception ignored) {
+                      }
+                      sr = null;
+                  }
+              }
+
+              private void startRecognizer(final CountDownLatch done) {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      say("Speech recognition is not available on this phone.", done);
+                      return;
+                  }
+                  destroyRecognizer();
+                  sr = SpeechRecognizer.createSpeechRecognizer(this);
+                  sr.setRecognitionListener(new RecognitionListener() {
+                      @Override public void onReadyForSpeech(Bundle p) {}
+                      @Override public void onBeginningOfSpeech() {}
+                      @Override public void onRmsChanged(float v) {}
+                      @Override public void onBufferReceived(byte[] b) {}
+                      @Override public void onEndOfSpeech() {}
+                      @Override public void onPartialResults(Bundle p) {}
+                      @Override public void onEvent(int t, Bundle p) {}
+
+                      @Override public void onError(int e) {
+                          destroyRecognizer();
+                          String msg;
+                          if (e == SpeechRecognizer.ERROR_NO_MATCH || e == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                              msg = "Sorry, I didn't catch that.";
+                          } else if (e == SpeechRecognizer.ERROR_NETWORK || e == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                                  || e == SpeechRecognizer.ERROR_SERVER) {
+                              msg = "I need internet for that.";
+                          } else if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                              msg = "I need microphone permission.";
+                          } else {
+                              msg = "Sorry, speech recognition failed.";
+                          }
+                          say(msg, done);
+                      }
+
+                      @Override public void onResults(Bundle r) {
+                          ArrayList<String> list = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                          destroyRecognizer();
+                          String text = (list == null || list.isEmpty()) ? "" : list.get(0);
+                          lastCmd = text;
+                          String reply = Commands.run(ListenService.this, text);
+                          say(reply, done);
+                      }
+                  });
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
+                  i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                  sr.startListening(i);
+              }
+
+              private void runCommand() {
+                  final CountDownLatch done = new CountDownLatch(1);
+                  raiseVolume();
+                  beep();
+                  main.postDelayed(() -> startRecognizer(done), 250);
+                  try {
+                      done.await(30, TimeUnit.SECONDS);
+                  } catch (InterruptedException ignored) {
+                  }
+                  main.post(this::destroyRecognizer);
+                  finishSpeech();
+              }
+
+              // ---------- service life ----------
+
+              @Override public int onStartCommand(Intent i, int flags, int id) {
+                  String a = i == null ? null : i.getAction();
+                  if ("STOP".equals(a)) { stopSelf(); return START_NOT_STICKY; }
+                  if ("TALK".equals(a)) { talkRequested = true; return START_NOT_STICKY; }
+                  if (running) return START_NOT_STICKY;
+                  NotificationChannel ch = new NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW);
+                  ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                  getSystemService(NotificationManager.class).createNotificationChannel(ch);
+                  startForeground(1, note("Starting"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                  lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:listen");
+                  lock.setReferenceCounted(false);
+                  initTts(true);
+                  running = true;
+                  ON = true;
+                  paused = false;
+                  worker = new Thread(this::listen);
+                  worker.start();
+                  return START_NOT_STICKY;
+              }
+
+              private OrtSession load(String name) throws Exception {
+                  try (InputStream in = getAssets().open(name)) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[65536];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      OrtSession.SessionOptions o = new OrtSession.SessionOptions();
+                      o.setIntraOpNumThreads(1);
+                      o.setInterOpNumThreads(1);
+                      return env.createSession(out.toByteArray(), o);
+                  }
+              }
+
+              private float[] run(OrtSession s, float[] data, long[] shape) throws Exception {
+                  try (OnnxTensor t = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape);
+                       OrtSession.Result r = s.run(Collections.singletonMap(s.getInputNames().iterator().next(), t))) {
+                      FloatBuffer f = ((OnnxTensor) r.get(0)).getFloatBuffer();
+                      float[] out = new float[f.remaining()];
+                      f.get(out);
+                      return out;
+                  }
+              }
+
+              private void resetState() {
+                  Arrays.fill(audio, 0f);
+                  Arrays.fill(mels, 1f);
+                  Arrays.fill(feats, 0f);
+                  seen = 0;
+              }
+
+              private float process(short[] chunk) throws Exception {
+                  System.arraycopy(audio, 1280, audio, 0, 480);
+                  for (int k = 0; k < 1280; k++) audio[480 + k] = chunk[k];
+                  float[] m = run(mel, audio, new long[]{1, 1760});
+                  System.arraycopy(mels, m.length, mels, 0, mels.length - m.length);
+                  for (int k = 0; k < m.length; k++) mels[mels.length - m.length + k] = m[k] / 10f + 2f;
+                  float[] e = run(embed, mels, new long[]{1, 76, 32, 1});
+                  System.arraycopy(feats, 96, feats, 0, feats.length - 96);
+                  System.arraycopy(e, 0, feats, feats.length - 96, 96);
+                  if (++seen < 20) return 0f;
+                  return run(word, feats, new long[]{1, 16, 96})[0];
+              }
+
+              private void checkBattery() {
+                  Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  if (b == null) return;
+                  int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, 100);
+                  int scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                  int pct = level * 100 / Math.max(scale, 1);
+                  boolean plugged = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+                  paused = !plugged && pct < (paused ? 45 : 40);
+              }
+
+              private void listen() {
+                  AudioRecord rec = null;
+                  try {
+                      env = OrtEnvironment.getEnvironment();
+                      mel = load("melspectrogram.onnx");
+                      embed = load("embedding_model.onnx");
+                      word = load("hey_jarvis_v0.1.onnx");
+                      int min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                      short[] chunk = new short[1280];
+                      ArrayDeque<short[]> pre = new ArrayDeque<>();
+                      float floor = 200f;
+                      int hang = 0;
+                      boolean active = false;
+                      long total = 0, activeN = 0, lastNote = 0, lastBat = 0;
+                      resetState();
+                      while (running) {
+                          long now = SystemClock.elapsedRealtime();
+                          if (rec == null || paused || now - lastBat > 10000) {
+                              lastBat = now;
+                              checkBattery();
+                          }
+                          if (paused) {
+                              if (rec != null) { rec.stop(); rec.release(); rec = null; }
+                              if (lock.isHeld()) lock.release();
+                              status = "Paused: battery low. Plug in to resume.";
+                              show();
+                              pre.clear();
+                              active = false;
+                              hang = 0;
+                              try { Thread.sleep(15000); } catch (InterruptedException ignored) {}
+                              continue;
+                          }
+                          if (talkRequested) {
+                              talkRequested = false;
+                              if (rec != null) { rec.stop(); rec.release(); rec = null; }
+                              status = "Listening for your command";
+                              show();
+                              runCommand();
+                              continue;
+                          }
+                          if (rec == null) {
+                              rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                                      AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 12800));
+                              rec.startRecording();
+                              if (!lock.isHeld()) lock.acquire();
+                              resetState();
+                              pre.clear();
+                              active = false;
+                              hang = 0;
+                              status = idleStatus();
+                              show();
+                          }
+                          int got = 0;
+                          while (got < 1280 && running) {
+                              int n = rec.read(chunk, got, 1280 - got);
+                              if (n < 0) throw new Exception("Mic error " + n);
+                              got += n;
+                          }
+                          if (!running) break;
+
+                          double sum = 0;
+                          for (int k = 0; k < 1280; k++) {
+                              int v = chunk[k] * GAIN;
+                              if (v > 32767) v = 32767;
+                              if (v < -32768) v = -32768;
+                              chunk[k] = (short) v;
+                              sum += (double) v * v;
+                          }
+                          float rms = (float) Math.sqrt(sum / 1280);
+                          boolean loud = rms > Math.max(200f, floor * 2.0f);
+                          floor = active ? floor * 0.999f + rms * 0.001f : floor * 0.98f + rms * 0.02f;
+                          if (loud) hang = 40;
+                          boolean was = active;
+                          if (hang > 0) { active = true; hang--; } else { active = false; }
+                          total++;
+                          if (active) activeN++;
+
+                          float best = 0f;
+                          if (!active) {
+                              pre.addLast(chunk.clone());
+                              if (pre.size() > 32) pre.removeFirst();
+                          } else {
+                              if (!was) {
+                                  resetState();
+                                  for (short[] p : pre) best = Math.max(best, process(p));
+                                  pre.clear();
+                              }
+                              best = Math.max(best, process(chunk));
+                          }
+                          if (best > WAKE) {
+                              heard++;
+                              status = "Heard you. Listening for your command.";
+                              show();
+                              rec.stop();
+                              rec.release();
+                              rec = null;
+                              runCommand();
+                              continue;
+                          }
+                          if (now - lastNote > 60000) {
+                              lastNote = now;
+                              busy = (int) (100 * activeN / Math.max(total, 1));
+                              status = idleStatus() + ". Heard you " + heard + " times. Busy " + busy + "%.";
+                              show();
+                          }
+                      }
+                  } catch (Exception ex) {
+                      getSystemService(NotificationManager.class).notify(2,
+                              new Notification.Builder(this, "jarvis").setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                                      .setContentTitle("Jarvis error").setContentText(String.valueOf(ex.getMessage())).build());
+                  } finally {
+                      if (rec != null) {
+                          try { rec.stop(); } catch (Exception ignored) {}
+                          rec.release();
+                      }
+                  }
+              }
+
+              @Override public void onDestroy() {
+                  running = false;
+                  ON = false;
+                  if (worker != null) {
+                      worker.interrupt();
+                      try { worker.join(1000); } catch (InterruptedException ignored) {}
+                  }
+                  main.removeCallbacksAndMessages(null);
+                  destroyRecognizer();
+                  finishSpeech();
+                  if (tts != null) tts.shutdown();
+                  if (lock != null && lock.isHeld()) lock.release();
+                  super.onDestroy();
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/jarvis/test/Commands.java <<'EOF'
+          package com.jarvis.test;
+
+          import android.Manifest;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.BatteryManager;
+          import android.provider.AlarmClock;
+          import android.provider.ContactsContract;
+          import android.provider.Settings;
+          import java.text.SimpleDateFormat;
+          import java.util.Calendar;
+          import java.util.Date;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          final class Commands {
+              private Commands() {}
+
+              private static final Pattern DUR = Pattern.compile("(\\d+)\\s*(second|sec|minute|min|hour|hr)s?");
+              private static final Pattern CLOCK = Pattern.compile("(?:at|for)\\s+(\\d{1,2})(?:[: ](\\d{2}))?(?:\\s*(am|pm|a m|p m))?");
+
+              static String run(Context c, String raw) {
+                  String t = raw == null ? "" : raw.toLowerCase(Locale.ROOT).replace(".", "").replace(",", "").replace("?", "").trim();
+                  if (t.isEmpty()) return "Sorry, I didn't catch that.";
+                  String n = digits(t);
+                  try {
+                      boolean remind = n.contains("remind");
+                      boolean alarm = n.contains("alarm") || n.contains("wake me");
+                      Matcher d = DUR.matcher(n);
+                      boolean hasDur = d.find();
+                      if (n.contains("timer") || (hasDur && (alarm || remind))) {
+                          if (!hasDur) return "For how long?";
+                          int v = Integer.parseInt(d.group(1));
+                          String u = d.group(2);
+                          int secs = u.startsWith("h") ? v * 3600 : u.startsWith("m") ? v * 60 : v;
+                          String label = "";
+                          Matcher r = Pattern.compile("remind me (?:to )?(.+?)\\s+(?:in|after)\\s").matcher(n);
+                          if (r.find()) label = r.group(1);
+                          Intent i = new Intent(AlarmClock.ACTION_SET_TIMER)
+                                  .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                                  .putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+                          if (!label.isEmpty()) i.putExtra(AlarmClock.EXTRA_MESSAGE, label);
+                          return launch(c, i, "Timer set for " + v + " " + unit(u, v) + ".");
+                      }
+                      if (alarm || remind) {
+                          int[] hm = parseClock(n);
+                          if (hm == null) return "What time should I set it for?";
+                          String label = "";
+                          Matcher r = Pattern.compile("remind me (?:to )?(.+?)\\s+(?:at|for)\\s").matcher(n);
+                          if (r.find()) label = r.group(1);
+                          Intent i = new Intent(AlarmClock.ACTION_SET_ALARM)
+                                  .putExtra(AlarmClock.EXTRA_HOUR, hm[0])
+                                  .putExtra(AlarmClock.EXTRA_MINUTES, hm[1])
+                                  .putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+                          if (!label.isEmpty()) i.putExtra(AlarmClock.EXTRA_MESSAGE, label);
+                          return launch(c, i, "Alarm set for " + fmt(hm[0], hm[1]) + ".");
+                      }
+                      Matcher m = Pattern.compile("^(?:open|launch|start)\\s+(?:the\\s+)?(.+?)(?:\\s+app)?$").matcher(t);
+                      if (m.find()) return openApp(c, m.group(1));
+                      m = Pattern.compile("^(?:call|phone|dial)\\s+(.+)$").matcher(t);
+                      if (m.find()) return call(c, m.group(1));
+                      if (t.contains("what time") || t.contains("time is it") || t.equals("time")) {
+                          return "It's " + new SimpleDateFormat("h:mm a", Locale.US).format(new Date()) + ".";
+                      }
+                      if (t.contains("date") || t.contains("what day")) {
+                          return "Today is " + new SimpleDateFormat("EEEE, d MMMM", Locale.US).format(new Date()) + ".";
+                      }
+                      if (t.contains("battery")) {
+                          Intent b = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                          if (b != null) {
+                              int pct = b.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / Math.max(b.getIntExtra(BatteryManager.EXTRA_SCALE, 100), 1);
+                              return "Battery is at " + pct + " percent.";
+                          }
+                      }
+                      if (t.matches("^(hi|hello|hey)( jarvis)?$")) return "At your service, sir.";
+                      return "Sorry, I can't do that yet.";
+                  } catch (Exception e) {
+                      return "Sorry, something went wrong.";
+                  }
+              }
+
+              private static String digits(String s) {
+                  String[][] w = {{"twelve", "12"}, {"eleven", "11"}, {"ten", "10"}, {"nine", "9"}, {"eight", "8"},
+                          {"seven", "7"}, {"six", "6"}, {"five", "5"}, {"four", "4"}, {"three", "3"}, {"two", "2"},
+                          {"one", "1"}, {"fifteen", "15"}, {"twenty", "20"}, {"thirty", "30"}};
+                  for (String[] p : w) s = s.replaceAll("\\b" + p[0] + "\\b", p[1]);
+                  return s.replace("half an hour", "30 minutes").replace("an hour", "1 hour")
+                          .replace("a minute", "1 minute").replace("a second", "1 second");
+              }
+
+              private static String unit(String u, int v) {
+                  String base = u.startsWith("h") ? "hour" : u.startsWith("m") ? "minute" : "second";
+                  return v == 1 ? base : base + "s";
+              }
+
+              private static int[] parseClock(String n) {
+                  Matcher m = CLOCK.matcher(n);
+                  if (!m.find()) return null;
+                  int h = Integer.parseInt(m.group(1));
+                  int min = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+                  String ap = m.group(3);
+                  if (h > 23 || min > 59) return null;
+                  if (ap != null) {
+                      boolean pm = ap.startsWith("p");
+                      if (h == 12) h = pm ? 12 : 0;
+                      else if (pm && h < 12) h += 12;
+                  } else if (h <= 12) {
+                      Calendar now = Calendar.getInstance();
+                      int cur = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
+                      int am = (h % 12) * 60 + min;
+                      int pmv = am + 720;
+                      int best = am > cur ? am : (pmv > cur ? pmv : am);
+                      h = best / 60;
+                      min = best % 60;
+                  }
+                  return new int[]{h, min};
+              }
+
+              private static String fmt(int h, int min) {
+                  int h12 = h % 12 == 0 ? 12 : h % 12;
+                  return h12 + ":" + String.format(Locale.US, "%02d", min) + (h < 12 ? " AM" : " PM");
+              }
+
+              private static String launch(Context c, Intent i, String ok) {
+                  if (!Settings.canDrawOverlays(c)) return "Please allow display over other apps, in the Jarvis app.";
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  try {
+                      c.startActivity(i);
+                      return ok;
+                  } catch (Exception e) {
+                      return "Sorry, I couldn't do that.";
+                  }
+              }
+
+              private static String clean(String s) {
+                  return s.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9 ]", "").trim();
+              }
+
+              private static String openApp(Context c, String name) {
+                  PackageManager pm = c.getPackageManager();
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  List<ResolveInfo> apps = pm.queryIntentActivities(q, 0);
+                  String want = clean(name);
+                  ResolveInfo best = null;
+                  int bestScore = 0;
+                  String bestLabel = "";
+                  for (ResolveInfo r : apps) {
+                      String label = r.loadLabel(pm).toString();
+                      String l = clean(label);
+                      int s = 0;
+                      if (l.equals(want)) s = 3;
+                      else if (l.length() >= 3 && (l.startsWith(want) || want.startsWith(l))) s = 2;
+                      else if (want.length() >= 3 && l.contains(want)) s = 1;
+                      if (s > bestScore) {
+                          bestScore = s;
+                          best = r;
+                          bestLabel = label;
+                      }
+                  }
+                  if (best == null) return "I couldn't find an app called " + name + ".";
+                  Intent i = pm.getLaunchIntentForPackage(best.activityInfo.packageName);
+                  if (i == null) return "I couldn't open " + bestLabel + ".";
+                  return launch(c, i, "Opening " + bestLabel + ".");
+              }
+
+              private static String call(Context c, String name) {
+                  if (c.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                      return "I need contacts permission.";
+                  }
+                  if (c.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+                      return "I need phone permission.";
+                  }
+                  String number = null;
+                  String found = name;
+                  try (Cursor cur = c.getContentResolver().query(
+                          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          new String[]{ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME},
+                          ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+                          new String[]{"%" + name.trim() + "%"}, null)) {
+                      if (cur != null && cur.moveToFirst()) {
+                          number = cur.getString(0);
+                          found = cur.getString(1);
+                      }
+                  }
+                  if (number == null) return "I couldn't find " + name + " in your contacts.";
+                  return launch(c, new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(number))), "Calling " + found + ".");
+              }
+          }
+          EOF
+          for f in melspectrogram.onnx embedding_model.onnx hey_jarvis_v0.1.onnx; do
+            curl -fsSL -o app/src/main/assets/$f https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$f
+          done
+      - name: Build
+        shell: bash
+        run: gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+      - name: Save error log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -n -E "error:|FAILURE|went wrong|Caused by|warning: \[" build.log | head -60 > err.txt || true
+          tail -n 60 build.log >> err.txt
+          mkdir log && cd log && git init -q && git checkout -q -b buildlog
+          cp ../err.txt build-log.txt
+          git add . && git -c user.name=ci -c user.email=ci@example.com commit -q -m "build log"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" buildlog
+      - name: Publish the app file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Jarvis test ${{ github.run_number }}"
